@@ -327,7 +327,7 @@ impl Filesystem for ArchetypeFS {
         let size = size as usize;
         let offset = offset as usize;
         match self.get_contents(ino, offset, size) {
-            Ok(content) => reply.data(&content[offset..content.len()]),
+            Ok(content) => reply.data(&content),
             Err(e) => {
                 reply.error(e);
                 return;

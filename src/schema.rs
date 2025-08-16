@@ -1,6 +1,7 @@
 
 use std::{collections::HashMap};
 
+use log::debug;
 use rusqlite::{types::ValueRef, Connection, Statement};
 
 const TABLE_LIST_SQL: &'static str = "
@@ -87,7 +88,6 @@ struct TableQueries<'conn> {
 pub struct TableInfo<'conn> {
     name: String,
     columns: Vec<ColumnInfo>,
-    ididx: usize,
     rowcount: usize,
     size: Option<usize>,
     queries: TableQueries<'conn>,
@@ -97,41 +97,41 @@ pub struct TableInfo<'conn> {
 impl<'conn> TableInfo<'conn> {
 
     pub fn iter_all<F>(&mut self, mut f: F) -> rusqlite::Result<()>
-    where F: for <'a> FnMut(&'a[Column<'a>])
+    where F: for <'a> FnMut(i64, &'a[Column<'a>])
     {
         self.queries.query_all_stmt.query_map([], |r| {
             let mut fields: Vec<Column> = vec![];
+            let rowid = r.get_ref(0)?.as_i64()?;
             for (idx, column) in self.columns.iter().enumerate() {
-                let value = r.get_ref(idx)?;
+                let value = r.get_ref(idx + 1)?;
                 fields.push(Column{ name: &column.name, value });
             }
-            f(&fields);
+            f(rowid, &fields);
             Ok(())
         })?
             .collect::<rusqlite::Result<()>>()
     }
 
     pub fn iter_range<F>(&mut self, start_id: i64, count: usize, mut f: F) -> rusqlite::Result<()>
-    where F: for <'a> FnMut(&'a[Column<'a>])
+    where F: for <'a> FnMut(i64, &'a[Column<'a>])
     {
         self.queries.query_range_stmt.query_map([start_id, count as i64], |r| {
             let mut fields: Vec<Column> = vec![];
+            let rowid = r.get_ref(0)?.as_i64()?;
             for (idx, column) in self.columns.iter().enumerate() {
-                let value = r.get_ref(idx)?;
+                let value = r.get_ref(idx + 1)?;
                 fields.push(Column{ name: &column.name, value });
             }
-            f(&fields);
+            f(rowid, &fields);
             Ok(())
         })?
             .collect::<rusqlite::Result<()>>()
     }
 
     fn fill_offset_cache<'a>(&'a mut self) -> rusqlite::Result<()> {
-        let ididx = self.ididx;
         let mut offsets = vec![];
         let mut curoffset = 0;
-        self.iter_all(|c| {
-            let id = c[ididx].value.as_i64().expect("Only integer-based primary keys supported");
+        self.iter_all(|id, c| {
             let jsonstr = serde_json::to_string(&to_json_row(c)).unwrap();
             offsets.push((id, curoffset));
             curoffset += jsonstr.as_bytes().len() + 1; // include new line character
@@ -166,16 +166,23 @@ impl<'conn> TableInfo<'conn> {
             }
         };
         let mut jsons = vec![];
-        self.iter_range(id, count, |cols| {
-            jsons.push(serde_json::to_string(&to_json_row(cols)).unwrap());
+        self.iter_range(id, count, |_rowid, cols| {
+            jsons.push(serde_json::to_string(&to_json_row(cols)).unwrap() + "\n");
         })?;
-        let json = jsons.join("\n");
+
+        let json = jsons.join("");
         let jsonstr = json.as_bytes();
+
+        debug!("offset: {}, size: {}, realoffset: {}, jsonlen: {}", offset, size, realoffset, jsonstr.len());
         let start = offset - realoffset;
+        let mut end = start + size;
         if start > jsonstr.len() {
             return Ok(Vec::new());
         }
-        Ok(jsonstr[start..(start + size)].to_vec())
+        if end > jsonstr.len() {
+            end = jsonstr.len();
+        }
+        Ok(jsonstr[start..end].to_vec())
     }
 
     pub fn get_size(&mut self) -> rusqlite::Result<usize> {
@@ -241,31 +248,21 @@ impl<'conn> SqliteManager<'conn> {
             .collect::<Vec<_>>()
             .join(",");
 
-        let idcols = &columns.iter()
-            .enumerate()
-            .filter(|(_idx, c)| c.pk != 0)
-            .collect::<Vec<_>>();
-        if idcols.len() != 1 {
-            panic!("Archetypefs only supports 1 pk column.")
-        }
-        let (ididx, idcol) = idcols[0];
-        let idname = &idcol.name;
-
         let query_all_stmt_sql = format!("
-            SELECT {}
+            SELECT rowid,{}
             FROM {}
-            ORDER BY {}
-        ", colnames, table, idname);
+            ORDER BY rowid
+        ", colnames, table);
 
         let query_all_stmt = self.conn.prepare(&query_all_stmt_sql)?;
 
         let query_range_stmt_sql = format!("
-            SELECT {}
+            SELECT rowid,{}
             FROM {}
-            WHERE {} >= ?1
-            ORDER BY {}
+            WHERE rowid >= ?1
+            ORDER BY rowid
             LIMIT ?2
-        ", colnames, table, idname, idname);
+        ", colnames, table);
 
         let query_range_stmt = self.conn.prepare(&query_range_stmt_sql)?;
         let queries = TableQueries {
@@ -276,7 +273,6 @@ impl<'conn> SqliteManager<'conn> {
         let table_info = TableInfo {
             name: table.to_owned(),
             columns,
-            ididx,
             rowcount,
             size: None,
             queries,
