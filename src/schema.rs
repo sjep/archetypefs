@@ -79,87 +79,27 @@ pub struct ColumnInfo {
     pk: u8
 }
 
-#[derive(Debug)]
-pub struct TableInfo {
+struct TableQueries<'conn> {
+    query_all_stmt: Statement<'conn>,
+    query_range_stmt: Statement<'conn>,
+}
+
+pub struct TableInfo<'conn> {
     name: String,
     columns: Vec<ColumnInfo>,
     ididx: usize,
-    size: usize,
+    rowcount: usize,
+    size: Option<usize>,
+    queries: TableQueries<'conn>,
     cached_offsets: Option<Vec<(i64, usize)>>
 }
 
-impl TableInfo {
-    fn new<'conn>(table: String, sqlite: &mut SqliteManager<'conn>) -> rusqlite::Result<Self> {
-        let columns = sqlite.table_info_query.query_map([&table], |row| {
-            Ok(ColumnInfo {
-                name: row.get(1)?,
-                notnull: row.get(3)?,
-                pk: row.get(5)?,
-            })
-        })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+impl<'conn> TableInfo<'conn> {
 
-        let sizesql = format!("
-            SELECT COUNT(*)
-            FROM {}
-        ", &table);
-        let mut sizestmt = sqlite.conn.prepare(&sizesql)?;
-        let size = sizestmt.query_one([], |row| {
-            row.get::<_, usize>(0)
-        })?;
-
-        let colnames = &columns.iter()
-            .map(|c| c.name.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-
-        let idcols = &columns.iter()
-            .enumerate()
-            .filter(|(idx, c)| c.pk != 0)
-            .collect::<Vec<_>>();
-        if idcols.len() != 1 {
-            panic!("Archetypefs only supports 1 pk column.")
-        }
-        let (ididx, idcol) = idcols[0];
-        let idname = &idcol.name;
-
-        let query_all_stmt_sql = format!("
-            SELECT {}
-            FROM {}
-            ORDER BY {}
-        ", colnames, table, idname);
-
-        let query_all_stmt = sqlite.conn.prepare(&query_all_stmt_sql)?;
-
-        let query_range_stmt_sql = format!("
-            SELECT {}
-            FROM {}
-            WHERE {} >= ?1
-            ORDER BY {}
-            LIMIT ?2
-        ", colnames, table, idname, idname);
-
-        let query_range_stmt = sqlite.conn.prepare(&query_range_stmt_sql)?;
-        let table_queries = TableQueries {
-            query_all_stmt,
-            query_range_stmt
-        };
-        sqlite.table_queries.insert(table.to_owned(), table_queries);
-
-        Ok(Self {
-            name: table,
-            columns,
-            ididx,
-            size,
-            cached_offsets: None
-        })
-    }
-
-    pub fn iter_all<'conn, F>(&mut self, sqlmgr: &mut SqliteManager<'conn>, mut f: F) -> rusqlite::Result<()>
+    pub fn iter_all<F>(&mut self, mut f: F) -> rusqlite::Result<()>
     where F: for <'a> FnMut(&'a[Column<'a>])
     {
-        let table_queries = sqlmgr.table_queries.get_mut(&self.name).unwrap();
-        table_queries.query_all_stmt.query_map([], |r| {
+        self.queries.query_all_stmt.query_map([], |r| {
             let mut fields: Vec<Column> = vec![];
             for (idx, column) in self.columns.iter().enumerate() {
                 let value = r.get_ref(idx)?;
@@ -171,11 +111,10 @@ impl TableInfo {
             .collect::<rusqlite::Result<()>>()
     }
 
-    pub fn iter_range<'conn, F>(&mut self, sqlmgr: &mut SqliteManager<'conn>, start_id: i64, count: usize, mut f: F) -> rusqlite::Result<()>
+    pub fn iter_range<F>(&mut self, start_id: i64, count: usize, mut f: F) -> rusqlite::Result<()>
     where F: for <'a> FnMut(&'a[Column<'a>])
     {
-        let table_queries = sqlmgr.table_queries.get_mut(&self.name).unwrap();
-        table_queries.query_range_stmt.query_map([start_id, count as i64], |r| {
+        self.queries.query_range_stmt.query_map([start_id, count as i64], |r| {
             let mut fields: Vec<Column> = vec![];
             for (idx, column) in self.columns.iter().enumerate() {
                 let value = r.get_ref(idx)?;
@@ -187,37 +126,38 @@ impl TableInfo {
             .collect::<rusqlite::Result<()>>()
     }
 
-    fn fill_offset_cache<'a, 'conn>(&'a mut self, sqlmgr: &'a mut SqliteManager<'conn>) -> rusqlite::Result<()> {
+    fn fill_offset_cache<'a>(&'a mut self) -> rusqlite::Result<()> {
         let ididx = self.ididx;
         let mut offsets = vec![];
         let mut curoffset = 0;
-        self.iter_all(sqlmgr, |c| {
+        self.iter_all(|c| {
             let id = c[ididx].value.as_i64().expect("Only integer-based primary keys supported");
             let jsonstr = serde_json::to_string(&to_json_row(c)).unwrap();
             offsets.push((id, curoffset));
             curoffset += jsonstr.as_bytes().len() + 1; // include new line character
         })?;
         self.cached_offsets = Some(offsets);
+        self.size = Some(curoffset);
         Ok(())
     }
 
-    fn get_idx<'a, 'conn>(&'a mut self, sqlmgr: &'a mut SqliteManager<'conn>, offset: usize) -> rusqlite::Result<usize> {
+    fn get_idx<'a>(&'a mut self, offset: usize) -> rusqlite::Result<usize> {
         if let None = self.cached_offsets {
-            self.fill_offset_cache(sqlmgr)?;
+            self.fill_offset_cache()?;
         }
 
         Ok(find_idx(self.cached_offsets.as_ref().unwrap(), offset))
     }
 
-    fn get_id_count<'a, 'conn>(&'a mut self, sqlmgr: &'a mut SqliteManager<'conn>, offset: usize, size: usize) -> rusqlite::Result<(usize, usize)> {
-        let idx1 = self.get_idx(sqlmgr, offset)?;
-        let idx2 = self.get_idx(sqlmgr, offset + size)?;
+    fn get_id_count<'a>(&'a mut self, offset: usize, size: usize) -> rusqlite::Result<(usize, usize)> {
+        let idx1 = self.get_idx(offset)?;
+        let idx2 = self.get_idx(offset + size)?;
         Ok((idx1, idx2 - idx1 + 1))
     }
 
-    pub fn read_offset<'a, 'conn>(&'a mut self, sqlmgr: &'a mut SqliteManager<'conn>, offset: usize, size: usize) -> rusqlite::Result<Vec<u8>> {
+    pub fn read_offset<'a>(&'a mut self, offset: usize, size: usize) -> rusqlite::Result<Vec<u8>> {
         let (id, realoffset, count) = {
-            let (startidx, count) = self.get_id_count(sqlmgr, offset, size)?;
+            let (startidx, count) = self.get_id_count(offset, size)?;
             let offsets = self.cached_offsets.as_ref().unwrap();
             if startidx >= offsets.len() {
                 (0, 0, 0)
@@ -226,7 +166,7 @@ impl TableInfo {
             }
         };
         let mut jsons = vec![];
-        self.iter_range(sqlmgr, id, count, |cols| {
+        self.iter_range(id, count, |cols| {
             jsons.push(serde_json::to_string(&to_json_row(cols)).unwrap());
         })?;
         let json = jsons.join("\n");
@@ -238,14 +178,12 @@ impl TableInfo {
         Ok(jsonstr[start..(start + size)].to_vec())
     }
 
-    pub fn get_size(&self) -> usize {
-        self.size
+    pub fn get_size(&mut self) -> rusqlite::Result<usize> {
+        if self.size.is_none() {
+            self.fill_offset_cache()?;
+        }
+        Ok(self.size.unwrap())
     }
-}
-
-struct TableQueries<'conn> {
-    query_all_stmt: Statement<'conn>,
-    query_range_stmt: Statement<'conn>,
 }
 
 pub struct SqliteManager<'conn> {
@@ -253,8 +191,7 @@ pub struct SqliteManager<'conn> {
     table_query: Statement<'conn>,
     table_info_query: Statement<'conn>,
     schema_query: Statement<'conn>,
-    table_queries: HashMap<String, TableQueries<'conn>>,
-    table_caches: HashMap<String, TableInfo>,
+    table_caches: HashMap<String, TableInfo<'conn>>,
 }
 
 impl<'conn> SqliteManager<'conn> {
@@ -267,7 +204,6 @@ impl<'conn> SqliteManager<'conn> {
             table_query,
             table_info_query,
             schema_query,
-            table_queries: HashMap::new(),
             table_caches: HashMap::new()
         })
     }
@@ -281,13 +217,74 @@ impl<'conn> SqliteManager<'conn> {
             .collect::<rusqlite::Result<Vec<_>>>()
     }
 
-    pub fn table_info<F, O>(&mut self, table: &str) -> rusqlite::Result<&TableInfo>
-    where F: Fn(&mut TableInfo, &mut Self) -> O {
-        if !self.table_caches.contains_key(table) {
-            let ti = TableInfo::new(table.to_owned(), self)?;
-            self.table_caches.insert(table.to_owned(), ti);
+    pub fn load_table_info(&mut self, table: &str) -> rusqlite::Result<()> {
+        let columns = self.table_info_query.query_map([&table], |row| {
+            Ok(ColumnInfo {
+                name: row.get(1)?,
+                notnull: row.get(3)?,
+                pk: row.get(5)?,
+            })
+        })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let rowcountsql = format!("
+            SELECT COUNT(*)
+            FROM {}
+        ", &table);
+        let mut rowcountstmt = self.conn.prepare(&rowcountsql)?;
+        let rowcount = rowcountstmt.query_one([], |row| {
+            row.get::<_, usize>(0)
+        })?;
+
+        let colnames = &columns.iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let idcols = &columns.iter()
+            .enumerate()
+            .filter(|(_idx, c)| c.pk != 0)
+            .collect::<Vec<_>>();
+        if idcols.len() != 1 {
+            panic!("Archetypefs only supports 1 pk column.")
         }
-        Ok(self.table_caches.get_mut(table).unwrap())
+        let (ididx, idcol) = idcols[0];
+        let idname = &idcol.name;
+
+        let query_all_stmt_sql = format!("
+            SELECT {}
+            FROM {}
+            ORDER BY {}
+        ", colnames, table, idname);
+
+        let query_all_stmt = self.conn.prepare(&query_all_stmt_sql)?;
+
+        let query_range_stmt_sql = format!("
+            SELECT {}
+            FROM {}
+            WHERE {} >= ?1
+            ORDER BY {}
+            LIMIT ?2
+        ", colnames, table, idname, idname);
+
+        let query_range_stmt = self.conn.prepare(&query_range_stmt_sql)?;
+        let queries = TableQueries {
+            query_all_stmt,
+            query_range_stmt
+        };
+
+        let table_info = TableInfo {
+            name: table.to_owned(),
+            columns,
+            ididx,
+            rowcount,
+            size: None,
+            queries,
+            cached_offsets: None
+        };
+
+        self.table_caches.insert(table.to_owned(), table_info);
+        Ok(())
     }
 
     pub fn schema(&mut self) -> rusqlite::Result<String> {
@@ -300,6 +297,26 @@ impl<'conn> SqliteManager<'conn> {
             .collect::<Vec<_>>()
             .join("");
         Ok(schemastr)
+    }
+
+    pub fn table_size(&mut self, table: &str) -> rusqlite::Result<usize> {
+        if !self.table_caches.contains_key(table) {
+            self.load_table_info(table)?;
+        }
+        self.table_caches
+            .get_mut(table)
+            .unwrap()
+            .get_size()
+    }
+
+    pub fn read_offset(&mut self, table: &str, offset: usize, size: usize) -> rusqlite::Result<Vec<u8>> {
+        if !self.table_caches.contains_key(table) {
+            self.load_table_info(table)?;
+        }
+        self.table_caches
+            .get_mut(table)
+            .unwrap()
+            .read_offset(offset, size)
     }
 }
 

@@ -1,5 +1,6 @@
 use std::{os::unix::fs::MetadataExt, sync::mpsc::{channel, Receiver, Sender}, time::{Duration, SystemTime}};
 
+use log::info;
 use rusqlite::Connection;
 
 use crate::schema::SqliteManager;
@@ -13,13 +14,21 @@ pub struct DbAttrs {
 
 fn process_msg(sqlite: &mut SqliteManager, msg: DbRunnerMsg) {
     match msg {
-        DbRunnerMsg::GetTables(tx) => {
+        DbRunnerMsg::GetTables(MsgArg{inp: _inp, tx}) => {
             let tables = sqlite.tables();
             tx.send(tables).unwrap();
         }
-        DbRunnerMsg::GetSchema(tx) => {
+        DbRunnerMsg::GetSchema(MsgArg{inp: _inp, tx}) => {
             let schema = sqlite.schema();
             tx.send(schema).unwrap()
+        }
+        DbRunnerMsg::GetTableSize(MsgArg{inp: table, tx}) => {
+            let table_size = sqlite.table_size(&table);
+            tx.send(table_size).unwrap()
+        },
+        DbRunnerMsg::ReadTable(MsgArg{inp: (table, offset, size), tx}) => {
+            let res = sqlite.read_offset(&table, offset, size);
+            tx.send(res).unwrap()
         }
     }
 }
@@ -29,14 +38,32 @@ fn launch_sqlite(conn: Connection, rx: Receiver<DbRunnerMsg>) {
     loop {
         match rx.recv() {
             Ok(m) => process_msg(&mut sqlite, m),
-            Err(e) => panic!("Channel shut down with error: {}", e)
+            Err(e) => {
+                info!("Channel shut down with error: {}", e);
+                break
+            }
         };
     }
 }
 
+struct MsgArg<I, O> {
+    inp: I,
+    tx: Sender<rusqlite::Result<O>>
+}
+
+impl<I, O> MsgArg<I, O> {
+    fn new(inp: I) -> (Self, Receiver<rusqlite::Result<O>>) {
+        let (tx, rx) = std::sync::mpsc::channel::<rusqlite::Result<O>>();
+        let msg = Self{inp, tx};
+        (msg, rx)
+    }
+}
+
 enum DbRunnerMsg {
-    GetTables(Sender<rusqlite::Result<Vec<String>>>),
-    GetSchema(Sender<rusqlite::Result<String>>)
+    GetTables(MsgArg<(), Vec<String>>),
+    GetSchema(MsgArg<(), String>),
+    GetTableSize(MsgArg<String, usize>),
+    ReadTable(MsgArg<(String, usize, usize), Vec<u8>>)
 }
 
 pub struct Sqlite {
@@ -84,14 +111,26 @@ impl Sqlite {
     }
 
     pub fn tables(&self) -> rusqlite::Result<Vec<String>> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.tx.send(DbRunnerMsg::GetTables(tx)).unwrap();
+        let (msg, rx) = MsgArg::new(());
+        self.tx.send(DbRunnerMsg::GetTables(msg)).unwrap();
         rx.recv().unwrap()
     }
 
     pub fn schema(&self) -> rusqlite::Result<String> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.tx.send(DbRunnerMsg::GetSchema(tx)).unwrap();
+        let (msg, rx) = MsgArg::new(());
+        self.tx.send(DbRunnerMsg::GetSchema(msg)).unwrap();
+        rx.recv().unwrap()
+    }
+
+    pub fn table_size(&self, table: &str) -> rusqlite::Result<usize> {
+        let (msg, rx) = MsgArg::new(table.to_owned());
+        self.tx.send(DbRunnerMsg::GetTableSize(msg)).unwrap();
+        rx.recv().unwrap()
+    }
+
+    pub fn read_table(&self, table: &str, offset: usize, size: usize) -> rusqlite::Result<Vec<u8>> {
+        let (msg, rx) = MsgArg::new((table.to_owned(), offset, size));
+        self.tx.send(DbRunnerMsg::ReadTable(msg)).unwrap();
         rx.recv().unwrap()
     }
 }

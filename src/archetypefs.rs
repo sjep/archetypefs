@@ -1,8 +1,8 @@
-use std::{ffi::OsStr, time::Duration, usize};
+use std::{ffi::OsStr, sync::atomic::{AtomicU64, Ordering}, time::Duration, u64, usize};
 
 use fuser::{FileAttr, FileType, Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen, Request, FUSE_ROOT_ID};
 use libc::{c_int, EIO, EISDIR, ENOENT, ENOSYS, ENOTDIR};
-use log::{debug, error};
+use log::{debug, error, info};
 
 use crate::{dbrunner::{DbAttrs, Sqlite}};
 
@@ -20,7 +20,7 @@ trait Contents {
 struct FileEntry {
     name: String,
     isdir: bool,
-    size: Option<u64>,
+    size: AtomicU64,
     contents: Box<dyn Contents>,
     children: Vec<u64>
 }
@@ -30,7 +30,7 @@ impl FileEntry {
         Self {
             name,
             isdir: false,
-            size: None,
+            size: AtomicU64::new(u64::MAX),
             contents,
             children: vec![]
         }
@@ -40,7 +40,7 @@ impl FileEntry {
         Self {
             name,
             isdir: true,
-            size: Some(0),
+            size: AtomicU64::new(0),
             contents: Box::new(DirContents{}),
             children
         }
@@ -55,7 +55,7 @@ impl Contents for DirContents {
     }
     
     fn size(&self, _sqlmgr: &Sqlite) -> Result<usize, c_int> {
-        Err(EISDIR)
+        Ok(0)
     }
 }
 
@@ -93,6 +93,7 @@ impl Contents for SchemaContents {
     }
     
     fn size(&self, sqlmgr: &Sqlite) -> Result<usize, c_int> {
+        info!("Getting size for schema");
         let schema = sqlmgr.schema()
             .map_err(|e| {
                 error!("Error getting schema: {}", e);
@@ -107,13 +108,21 @@ struct TableContents {
 }
 
 impl Contents for TableContents {
-    fn gen_contents(&self, _sqlite: &Sqlite, _offset: usize, _size: usize) -> Result<Vec<u8>, c_int> {
-        Ok("Not Implemented".as_bytes().to_vec())
+    fn gen_contents(&self, sqlite: &Sqlite, offset: usize, size: usize) -> Result<Vec<u8>, c_int> {
+        sqlite.read_table(&self.table, offset, size)
+            .map_err(|e| {
+                error!("Error reading table: {}", e);
+                EIO
+            })
 
     }
     
-    fn size(&self, sqlmgr: &Sqlite) -> Result<usize, c_int> {
-        Ok(0)
+    fn size(&self, sqlite: &Sqlite) -> Result<usize, c_int> {
+        sqlite.table_size(&self.table)
+            .map_err(|e| {
+                error!("Error getting table size: {}", e);
+                EIO
+            })
     }
 }
 
@@ -126,12 +135,13 @@ impl FileEntry {
         }
     }
 
-    fn get_size(&mut self, sqlite: &Sqlite) -> Result<u64, i32> {
-        if let Some(sz) = self.size {
-            return Ok(sz);
+    fn get_size(&self, sqlite: &Sqlite) -> Result<u64, i32> {
+        let size = self.size.load(Ordering::Relaxed);
+        if size != u64::MAX {
+            return Ok(size);
         }
         let sz = self.contents.size(sqlite)? as u64;
-        self.size = Some(sz);
+        self.size.store(sz, Ordering::Relaxed);
         Ok(sz)
     }
 }
@@ -144,8 +154,6 @@ pub struct ArchetypeFS {
 
 impl<'db> ArchetypeFS {
     pub fn new(sqlite: Sqlite) -> anyhow::Result<Self> {
-
-
         let mut file_list = vec![
             FileEntry::newfile(String::new(), Box::new(NotImplemented{})),
             FileEntry::newdir(String::new(), vec![SCHEMA_INO, TABLE_DIR_INO]),
@@ -239,7 +247,14 @@ impl Filesystem for ArchetypeFS {
         for cino in &entry.children {
             let child = &self.file_list[*cino as usize];
             if name.as_encoded_bytes() == child.name.as_bytes() {
-                reply.entry(&Duration::default(), &self.genattr(*cino, 0, child.isdir), 0);
+                let size = match child.get_size(&self.sqlite) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        reply.error(e);
+                        return;
+                    }
+                };
+                reply.entry(&Duration::default(), &self.genattr(*cino, size, child.isdir), 0);
                 return;
             }
         }
