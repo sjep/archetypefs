@@ -23,6 +23,7 @@ const SCHEMA_SQL: &'static str = "
     FROM sqlite_schema
 ";
 
+const RAND_32B_SEED: i64 = 0x18577E07;
 
 #[derive(Debug)]
 pub struct Column<'a> {
@@ -49,7 +50,7 @@ pub fn to_json_row(columns: &[Column]) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
-fn find_idx(a: &[(i64, usize)], offset: usize) -> usize {
+fn find_idx(a: &[(f64, usize)], offset: usize) -> usize {
     if a.len() == 0 {
         return 0;
     }
@@ -91,17 +92,17 @@ pub struct TableInfo<'conn> {
     rowcount: usize,
     size: Option<usize>,
     queries: TableQueries<'conn>,
-    cached_offsets: Option<Vec<(i64, usize)>>
+    cached_offsets: Option<Vec<(f64, usize)>>
 }
 
 impl<'conn> TableInfo<'conn> {
 
     pub fn iter_all<F>(&mut self, mut f: F) -> rusqlite::Result<()>
-    where F: for <'a> FnMut(i64, &'a[Column<'a>])
+    where F: for <'a> FnMut(f64, &'a[Column<'a>])
     {
         self.queries.query_all_stmt.query_map([], |r| {
             let mut fields: Vec<Column> = vec![];
-            let rowid = r.get_ref(0)?.as_i64()?;
+            let rowid = r.get_ref(0)?.as_f64()?;
             for (idx, column) in self.columns.iter().enumerate() {
                 let value = r.get_ref(idx + 1)?;
                 fields.push(Column{ name: &column.name, value });
@@ -112,12 +113,12 @@ impl<'conn> TableInfo<'conn> {
             .collect::<rusqlite::Result<()>>()
     }
 
-    pub fn iter_range<F>(&mut self, start_id: i64, count: usize, mut f: F) -> rusqlite::Result<()>
-    where F: for <'a> FnMut(i64, &'a[Column<'a>])
+    pub fn iter_range<F>(&mut self, start_id: f64, count: usize, mut f: F) -> rusqlite::Result<()>
+    where F: for <'a> FnMut(f64, &'a[Column<'a>])
     {
-        self.queries.query_range_stmt.query_map([start_id, count as i64], |r| {
+        self.queries.query_range_stmt.query_map([start_id, count as f64], |r| {
             let mut fields: Vec<Column> = vec![];
-            let rowid = r.get_ref(0)?.as_i64()?;
+            let rowid = r.get_ref(0)?.as_f64()?;
             for (idx, column) in self.columns.iter().enumerate() {
                 let value = r.get_ref(idx + 1)?;
                 fields.push(Column{ name: &column.name, value });
@@ -160,7 +161,7 @@ impl<'conn> TableInfo<'conn> {
             let (startidx, count) = self.get_id_count(offset, size)?;
             let offsets = self.cached_offsets.as_ref().unwrap();
             if startidx >= offsets.len() {
-                (0, 0, 0)
+                (0.0, 0, 0)
             } else {
                 (offsets[startidx].0, offsets[startidx].1, count)
             }
@@ -248,23 +249,33 @@ impl<'conn> SqliteManager<'conn> {
             .collect::<Vec<_>>()
             .join(",");
 
-        let query_all_stmt_sql = format!("
-            SELECT rowid,{}
-            FROM {}
-            ORDER BY rowid
-        ", colnames, table);
+        let row_id = format!("SIN((rowid | {}) & (~(rowid & {})))", RAND_32B_SEED, RAND_32B_SEED);
 
-        let query_all_stmt = self.conn.prepare(&query_all_stmt_sql)?;
+        let query_all_stmt_sql = format!("
+            SELECT {},{}
+            FROM {}
+            ORDER BY {}
+        ", row_id, colnames, table, row_id);
+
+        println!("{}", query_all_stmt_sql);
+
+        let query_all_stmt = self.conn.prepare(&query_all_stmt_sql)
+            .unwrap_or_else(|e| {
+                panic!("Error with query_all_stmt: {}", e);
+            });
 
         let query_range_stmt_sql = format!("
-            SELECT rowid,{}
+            SELECT {},{}
             FROM {}
-            WHERE rowid >= ?1
-            ORDER BY rowid
+            WHERE {} >= ?1
+            ORDER BY {}
             LIMIT ?2
-        ", colnames, table);
+        ", row_id, colnames, table, row_id, row_id);
 
-        let query_range_stmt = self.conn.prepare(&query_range_stmt_sql)?;
+        let query_range_stmt = self.conn.prepare(&query_range_stmt_sql)
+            .unwrap_or_else(|e| {
+                panic!("Error with query_range_stmt: {}", e);
+            });
         let queries = TableQueries {
             query_all_stmt,
             query_range_stmt
@@ -326,17 +337,17 @@ mod tests {
         let mut a = vec![];
         assert_eq!(0, find_idx(&a, 0));
 
-        a.push((0, 0));
+        a.push((0.0, 0));
         assert_eq!(0, find_idx(&a, 0));
         assert_eq!(0, find_idx(&a, 63));
 
-        a.push((2, 64));
+        a.push((2.0, 64));
         assert_eq!(0, find_idx(&a, 0));
         assert_eq!(0, find_idx(&a, 63));
         assert_eq!(1, find_idx(&a, 64));
         assert_eq!(1, find_idx(&a, 104));
 
-        a.push((3, 128));
+        a.push((3.0, 128));
         assert_eq!(0, find_idx(&a, 0));
         assert_eq!(0, find_idx(&a, 63));
         assert_eq!(1, find_idx(&a, 64));
@@ -344,7 +355,7 @@ mod tests {
         assert_eq!(2, find_idx(&a, 128));
         assert_eq!(2, find_idx(&a, 148));
 
-        a.push((4, 198));
+        a.push((4.0, 198));
         assert_eq!(0, find_idx(&a, 0));
         assert_eq!(0, find_idx(&a, 63));
         assert_eq!(1, find_idx(&a, 64));
