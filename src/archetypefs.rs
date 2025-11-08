@@ -149,7 +149,6 @@ impl FileEntry {
 pub struct ArchetypeFS {
     sqlite: Sqlite,
     file_list: Vec<FileEntry>,
-    db_attrs: DbAttrs,
 }
 
 impl<'db> ArchetypeFS {
@@ -172,9 +171,8 @@ impl<'db> ArchetypeFS {
             next_ino += 1;
         }
 
-        let db_attrs = sqlite.db_attrs()?;
 
-        Ok(Self {sqlite, file_list, db_attrs})
+        Ok(Self {sqlite, file_list})
     }
 
     fn genattr(&self, ino: u64, size: u64, isdir: bool) -> FileAttr {
@@ -188,15 +186,17 @@ impl<'db> ArchetypeFS {
         } else {
             fuser::FileType::RegularFile
         };
+
+        let db_attrs = self.sqlite.db_attrs();
         
         FileAttr{
             ino,
             size,
             blocks,
-            atime: self.db_attrs.atime,
-            mtime: self.db_attrs.mtime,
-            ctime: self.db_attrs.ctime,
-            crtime: self.db_attrs.crtime,
+            atime: db_attrs.atime,
+            mtime: db_attrs.mtime,
+            ctime: db_attrs.ctime,
+            crtime: db_attrs.crtime,
             kind,
             perm: 0755,
             nlink: 0,

@@ -216,6 +216,10 @@ impl<'conn> SqliteManager<'conn> {
         })
     }
 
+    pub fn reset(&mut self) {
+        self.table_caches.drain();
+    }
+
     pub fn tables(&mut self) -> rusqlite::Result<Vec<String>> {
         let dbname = self.conn.db_name(0)?;
 

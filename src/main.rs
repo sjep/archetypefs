@@ -18,7 +18,8 @@ fn launch_fs(flags: ArgMatches) -> Result<(), (anyhow::Error, &'static str)> {
     let dbconn = rusqlite::Connection::open(dbpath)
         .map_err(|e| (e.into(), "opening sqlite DB"))?;
 
-    let sqlite = Sqlite::launch(dbconn);
+    let sqlite = Sqlite::launch(dbconn)
+        .map_err(|e| (e.into(), "launching database runner"))?;
 
     let optmp = flags
         .get_one::<String>("target");

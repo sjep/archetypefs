@@ -1,15 +1,29 @@
-use std::{os::unix::fs::MetadataExt, sync::mpsc::{channel, Receiver, Sender}, time::{Duration, SystemTime}};
+use std::{os::unix::fs::MetadataExt, sync::{mpsc::{channel, Receiver, Sender}, Mutex}, time::{Duration, SystemTime}};
 
 use log::info;
 use rusqlite::Connection;
 
 use crate::schema::SqliteManager;
 
+#[derive(Debug, Clone)]
 pub struct DbAttrs {
     pub atime: SystemTime,
     pub mtime: SystemTime,
     pub ctime: SystemTime,
     pub crtime: SystemTime
+}
+
+impl DbAttrs {
+    pub fn new(path: &str) -> Result<Self, std::io::Error> {
+        let md = std::fs::metadata(path)?;
+        let crtime = md.created()?;
+        Ok(DbAttrs{
+            atime: SystemTime::UNIX_EPOCH + Duration::from_secs(md.atime() as u64),
+            mtime: SystemTime::UNIX_EPOCH + Duration::from_secs(md.mtime() as u64),
+            ctime: SystemTime::UNIX_EPOCH + Duration::from_secs(md.ctime() as u64),
+            crtime
+        })
+    }
 }
 
 fn process_msg(sqlite: &mut SqliteManager, msg: DbRunnerMsg) {
@@ -30,6 +44,10 @@ fn process_msg(sqlite: &mut SqliteManager, msg: DbRunnerMsg) {
             let res = sqlite.read_offset(&table, offset, size);
             tx.send(res).unwrap()
         }
+        DbRunnerMsg::Reset(MsgArg{inp: _inp, tx}) => {
+            sqlite.reset();
+            tx.send(Ok(())).unwrap();
+        },
     }
 }
 
@@ -63,72 +81,68 @@ enum DbRunnerMsg {
     GetTables(MsgArg<(), Vec<String>>),
     GetSchema(MsgArg<(), String>),
     GetTableSize(MsgArg<String, usize>),
-    ReadTable(MsgArg<(String, usize, usize), Vec<u8>>)
+    ReadTable(MsgArg<(String, usize, usize), Vec<u8>>),
+    Reset(MsgArg<(), ()>)
 }
 
 pub struct Sqlite {
     tx: Sender<DbRunnerMsg>,
-    path: Option<String>
+    path: String,
+    db_attrs: Mutex<DbAttrs>
 }
 
 impl Sqlite {
-    pub fn launch(conn: Connection) -> Self {
-        let path = conn.path().map(|p| p.to_owned());
+    pub fn launch(conn: Connection) -> Result<Self, anyhow::Error> {
+        let path = conn.path().map(|p| p.to_owned())
+            .expect("The sqlite instance cannot be memory-only");
+        let attrs = DbAttrs::new(&path)?;
+
         let (tx, rx) = channel();
         std::thread::spawn(move|| {
             launch_sqlite(conn, rx);
         });
-        Self{tx, path}
+        Ok(Self{tx, path, db_attrs: Mutex::new(attrs)})
     }
 
-    pub fn path(&self) -> Option<&str> {
-        self.path.as_deref()
+    pub fn db_attrs(&self) -> DbAttrs {
+        self.db_attrs.lock().unwrap().clone()
     }
 
-    pub fn db_attrs(&self) -> Result<DbAttrs, std::io::Error> {
-        let res = match self.path() {
-            Some(p) => {
-                let md = std::fs::metadata(p)?;
-                let crtime = md.created()?;
-                DbAttrs{
-                    atime: SystemTime::UNIX_EPOCH + Duration::from_secs(md.atime() as u64),
-                    mtime: SystemTime::UNIX_EPOCH + Duration::from_secs(md.mtime() as u64),
-                    ctime: SystemTime::UNIX_EPOCH + Duration::from_secs(md.ctime() as u64),
-                    crtime
-                }
-            }
-            None => {
-                let now = SystemTime::now();
-                DbAttrs {
-                    atime: now,
-                    mtime: now,
-                    ctime: now,
-                    crtime: now
-                }
-            }
-        };
-        Ok(res)
+    pub fn check_mtime(&self) {
+        let newattrs = DbAttrs::new(&self.path)
+            .expect("Couldn't collect metadata on db path");
+        let mut oldattrs = self.db_attrs.lock().unwrap();
+        if newattrs.mtime != oldattrs.mtime {
+            let (msg, rx) = MsgArg::new(());
+            self.tx.send(DbRunnerMsg::Reset(msg)).unwrap();
+            rx.recv().unwrap().unwrap();
+        }
+        *oldattrs = newattrs
     }
 
     pub fn tables(&self) -> rusqlite::Result<Vec<String>> {
+        self.check_mtime();
         let (msg, rx) = MsgArg::new(());
         self.tx.send(DbRunnerMsg::GetTables(msg)).unwrap();
         rx.recv().unwrap()
     }
 
     pub fn schema(&self) -> rusqlite::Result<String> {
+        self.check_mtime();
         let (msg, rx) = MsgArg::new(());
         self.tx.send(DbRunnerMsg::GetSchema(msg)).unwrap();
         rx.recv().unwrap()
     }
 
     pub fn table_size(&self, table: &str) -> rusqlite::Result<usize> {
+        self.check_mtime();
         let (msg, rx) = MsgArg::new(table.to_owned());
         self.tx.send(DbRunnerMsg::GetTableSize(msg)).unwrap();
         rx.recv().unwrap()
     }
 
     pub fn read_table(&self, table: &str, offset: usize, size: usize) -> rusqlite::Result<Vec<u8>> {
+        self.check_mtime();
         let (msg, rx) = MsgArg::new((table.to_owned(), offset, size));
         self.tx.send(DbRunnerMsg::ReadTable(msg)).unwrap();
         rx.recv().unwrap()
